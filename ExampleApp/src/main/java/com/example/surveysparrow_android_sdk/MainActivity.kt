@@ -116,21 +116,43 @@ fun Main() {
 
     }
 
-    val spotCheckConfig = remember {
-        SpotCheckConfig(
-            domainName= "your-domain-name",
-            targetToken= "your-token",
-            userDetails = hashMapOf(),
-            variables = mapOf(),
-            customProperties = mapOf(),
-            preferences = context.getSharedPreferences("spotcheck", Context.MODE_PRIVATE),
-            spotCheckListener = spotCheckListener
-        )
-    }
+    // Test hooks for the SpotCheck device tests: intent extras override the config, and the
+    // home screen's "Log in (test)" button re-creates it with a known user, like an app after login.
+    val extras = (context as? android.app.Activity)?.intent?.extras
+    fun extra(key: String): String? = extras?.getString(key)
+    fun buildConfig(email: String? = extra("ss_email"), token: String? = extra("ss_token")) = SpotCheckConfig(
+        domainName = extra("ss_domain") ?: "your-domain-name",
+        targetToken = token ?: "your-token",
+        userDetails = hashMapOf<String, String>().apply {
+            email?.let { put("email", it) }
+            extra("ss_first_name")?.let { put("firstName", it) }
+            extra("ss_last_name")?.let { put("lastName", it) }
+            extra("ss_mobile")?.let { put("mobile", it) }
+            extra("ss_uuid")?.let { put("uuid", it) }
+        },
+        variables = buildMap<String, Any> {
+            extra("ss_lang")?.let { put("sparrowLang", it) }
+            extra("ss_var_text")?.let { put("text_var", it) }
+            extra("ss_var_number")?.toIntOrNull()?.let { put("number_var", it) }
+        },
+        customProperties = buildMap<String, Any> {
+            extra("ss_cp_plan")?.let { put("plan", it) }
+        },
+        preferences = context.getSharedPreferences("spotcheck", Context.MODE_PRIVATE),
+        spotCheckListener = if (extras?.getBoolean("ss_no_listener") == true) null else spotCheckListener
+    )
+    var spotCheckConfig by remember { mutableStateOf(buildConfig()) }
+    var loggedInAs by remember { mutableStateOf(extra("ss_email") ?: "anonymous") }
 
     val navController = rememberNavController()
     NavHost(navController = navController, startDestination = "home") {
-        composable("home") { HomeScreen(navController) }
+        composable("home") {
+            HomeScreen(navController, loggedInAs) {
+                val email = extra("ss_login_email") ?: "e2e.login@example.com"
+                spotCheckConfig = buildConfig(email, extra("ss_login_token") ?: extra("ss_token")) // ss_login_token: another target (SDK-008)
+                loggedInAs = email
+            }
+        }
         composable("spotCheck") { SpotCheckScreen(navController, spotCheckConfig) }
         composable("spotCheck2") { SpotCheckScreen2(navController, spotCheckConfig) }
         composable("mobileSdk") { MobileSdkScreen(navController) }
@@ -138,7 +160,7 @@ fun Main() {
     }
 }
 @Composable
-fun HomeScreen(navController: NavController) {
+fun HomeScreen(navController: NavController, loggedInAs: String = "anonymous", onLogin: () -> Unit = {}) {
 
     Column(
         modifier = Modifier.fillMaxSize(),
@@ -167,6 +189,11 @@ fun HomeScreen(navController: NavController) {
         }) {
             Text(text = "SpotCheck Example 2")
         }
+        Spacer(modifier = Modifier.height(8.dp))
+        Button(onClick = onLogin) {
+            Text(text = "Log in (test)")
+        }
+        Text(text = "User: $loggedInAs", style = MaterialTheme.typography.bodySmall)
         
         Spacer(modifier = Modifier.height(32.dp))
         
@@ -192,9 +219,15 @@ fun HomeScreen(navController: NavController) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SpotCheckScreen(navController: NavController, spotCheckConfig: SpotCheckConfig) {
+    // Test hook: intent extras "ss_opt_email" / "ss_opt_var" become trackScreen options.
+    val hookExtras = (LocalContext.current as? android.app.Activity)?.intent?.extras
+    val trackOptions = buildMap<String, Any> {
+        hookExtras?.getString("ss_opt_email")?.let { put("userDetails", mapOf("email" to it)) }
+        hookExtras?.getString("ss_opt_var")?.let { put("variables", mapOf("text_var" to it)) }
+    }
 
     LaunchedEffect(Unit) {
-        trackScreen(screen= "SpotCheckScreen", config = spotCheckConfig)
+        trackScreen(screen= "SpotCheckScreen", config = spotCheckConfig, options = trackOptions)
     }
 
     var isButtonClicked by remember { mutableStateOf(false) }
@@ -375,20 +408,33 @@ fun MobileSdkScreen(navController: NavController) {
     }
 }
 
-private fun startMobileSdkSurvey(activity: MainActivity) {
-    val params = arrayOf(
-        SsSurvey.CustomParam("emailaddress", "email@surveysparrow.com"),
-        SsSurvey.CustomParam("email", "email@surveysparrow.com"),
-        SsSurvey.CustomParam("url", "a")
+/**
+ * Test hook: custom params for the classic survey screens. The intent extra
+ * "ss_classic_email" replaces the default email; "none" sends no email params.
+ * "ss_classic_lang" replaces SS_LANG_CODE.
+ * "ss_classic_token" (read where the survey is built) replaces SS_TOKEN.
+ */
+private fun classicSurveyParams(activity: MainActivity): Array<SsSurvey.CustomParam> {
+    val email = activity.intent?.extras?.getString("ss_classic_email") ?: "email@surveysparrow.com"
+    val emailParams = if (email == "none") emptyList() else listOf(
+        SsSurvey.CustomParam("emailaddress", email),
+        SsSurvey.CustomParam("email", email)
     )
-    val properties = hashMapOf("langCode" to MainActivity.SS_LANG_CODE)
+    return (emailParams + SsSurvey.CustomParam("url", "a")).toTypedArray()
+}
+
+private fun startMobileSdkSurvey(activity: MainActivity) {
+    val params = classicSurveyParams(activity)
+    val properties = hashMapOf("langCode" to (activity.intent?.extras?.getString("ss_classic_lang") ?: MainActivity.SS_LANG_CODE))
     
     val survey = SsSurvey(
-        MainActivity.SS_DOMAIN,
-        MainActivity.SS_TOKEN,
+        activity.intent?.extras?.getString("ss_domain") ?: MainActivity.SS_DOMAIN,
+        activity.intent?.extras?.getString("ss_classic_token") ?: MainActivity.SS_TOKEN,
         params,
         properties
     )
+    // Test hook: "ss_classic_nps" opens the token as an NPS survey (/n/ path).
+    if (activity.intent?.extras?.getBoolean("ss_classic_nps") == true) survey.setSurveyType(SurveySparrow.NPS)
     
     val surveySparrow = SurveySparrow(activity, survey)
         .setAppBarTitle("Feedback Survey")
@@ -400,6 +446,16 @@ private fun startMobileSdkSurvey(activity: MainActivity) {
         .setFeedbackType(SurveySparrow.SINGLE_FEEDBACK)
     
     surveySparrow.setValidateSurveyListener(activity)
+    // Test hook: "ss_classic_schedule_ms" schedules instead of opening (start after and
+    // repeat every that many ms, single feedback); "ss_classic_clear" clears the schedule first.
+    val hookExtras = activity.intent?.extras
+    val scheduleMs = hookExtras?.getString("ss_classic_schedule_ms")?.toLongOrNull()
+    if (scheduleMs != null) {
+        if (hookExtras.getBoolean("ss_classic_clear")) surveySparrow.clearSchedule()
+        surveySparrow.setStartAfter(scheduleMs).setRepeatInterval(scheduleMs)
+        surveySparrow.scheduleSurvey(MainActivity.SURVEY_REQUEST_CODE)
+        return
+    }
     surveySparrow.startSurvey(MainActivity.SURVEY_REQUEST_CODE)
 }
 
@@ -462,16 +518,12 @@ fun EmbedSurveyScreen(navController: NavController) {
 }
 
 private fun loadEmbedSurvey(activity: MainActivity, containerId: Int) {
-    val params = arrayOf(
-        SsSurvey.CustomParam("emailaddress", "email@surveysparrow.com"),
-        SsSurvey.CustomParam("email", "email@surveysparrow.com"),
-        SsSurvey.CustomParam("url", "a")
-    )
+    val params = classicSurveyParams(activity)
     val properties = hashMapOf("langCode" to MainActivity.SS_LANG_CODE)
     
     val survey = SsSurvey(
-        MainActivity.SS_DOMAIN,
-        MainActivity.SS_TOKEN,
+        activity.intent?.extras?.getString("ss_domain") ?: MainActivity.SS_DOMAIN,
+        activity.intent?.extras?.getString("ss_classic_token") ?: MainActivity.SS_TOKEN,
         params,
         properties
     )
